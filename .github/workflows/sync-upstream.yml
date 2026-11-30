@@ -14,7 +14,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
     steps:
-      - name: Merge latest upstream release
+      - name: Merge latest upstream release and sync its tag
         shell: bash
         run: |
           set -euo pipefail
@@ -22,7 +22,9 @@ jobs:
             echo '::error::Select a branch, not a tag, for upstream synchronization.' >&2
             exit 1
           }
-          upstream=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name')
+          fork=$(gh api "repos/$GITHUB_REPOSITORY")
+          upstream=$(jq -er '.parent.full_name | select(type == "string" and length > 0)' <<< "$fork")
+          default_branch=$(jq -er '.default_branch | select(type == "string" and length > 0)' <<< "$fork")
           release=$(gh api "repos/$upstream/releases/latest")
           tag=$(jq -er '
             select(.draft == false and .prerelease == false)
@@ -32,10 +34,19 @@ jobs:
             echo '::error::Latest upstream release must be published, non-prerelease, and tagged vX.Y.Z.' >&2
             exit 1
           }
-          encoded_tag=$(jq -rn --arg tag "$tag" '$tag | @uri')
-          sha=$(gh api "repos/$upstream/commits/$encoded_tag" --jq '.sha')
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo '::error::Upstream release tag did not resolve to a full commit SHA.' >&2
+          ref="refs/tags/$tag"
+          tag_object=$(gh api "repos/$upstream/git/ref/tags/$tag" | jq -er --arg ref "$ref" '
+            select(.ref == $ref and .object.type == "tag")
+            | .object.sha | select(test("^[0-9a-f]{40}$"))
+          ') || {
+            echo "::error::Upstream $tag must point to an annotated tag object." >&2
+            exit 1
+          }
+          sha=$(gh api "repos/$upstream/git/tags/$tag_object" | jq -er --arg tag "$tag" --arg object "$tag_object" '
+            select(.sha == $object and .tag == $tag and .object.type == "commit")
+            | .object.sha | select(test("^[0-9a-f]{40}$"))
+          ') || {
+            echo "::error::Upstream $tag did not resolve to a commit through its annotated tag." >&2
             exit 1
           }
           result=$(gh api --include --method POST "repos/$GITHUB_REPOSITORY/merges" \
@@ -46,3 +57,32 @@ jobs:
             204) echo "Already up to date: $GITHUB_REPOSITORY:$GITHUB_REF_NAME contains $tag ($sha)." ;;
             *) echo "::error::Unexpected merge status: $status" >&2; exit 1 ;;
           esac
+
+          # A manual sync to another branch must not change repository-wide release tags.
+          if [[ "$GITHUB_REF_NAME" != "$default_branch" ]]; then
+            echo "Skipped tag sync: only $default_branch publishes upstream tags."
+            exit 0
+          fi
+
+          # The matching-refs endpoint returns an empty list for an absent tag; ignore prefix matches.
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" | jq -er --arg ref "$ref" '
+            map(select(.ref == $ref))
+            | if length == 0 then "" else .[0].object.sha | select(test("^[0-9a-f]{40}$")) end
+          ')
+          if [[ -z "$current" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=$ref" -f "sha=$tag_object" >/dev/null
+            action=Created
+          elif [[ "$current" != "$tag_object" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" -f "sha=$tag_object" -F force=true >/dev/null
+            action="Replaced $current with"
+          else
+            action="Already synchronized"
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" | jq -e --arg ref "$ref" --arg object "$tag_object" '
+            .ref == $ref and .object.type == "tag" and .object.sha == $object
+          ' >/dev/null || {
+            echo "::error::Fork $ref does not point to upstream tag object $tag_object." >&2
+            exit 1
+          }
+          echo "$action $ref at $tag_object (upstream commit $sha)."
