@@ -272,19 +272,23 @@ def _set_fast(rid, params, key, value, session):
                 overrides = None
         if overrides is None:
             return _err(rid, 4002, f"{nv} mode is not available for this model")
-    if session is not None:
-        # Session-scoped like `reasoning` (global = `--global` / Settings → Model): writing config.yaml
-        # here flipped fast mode for every surface. The create override survives rebuilds; "" pins normal.
-        session["create_service_tier_override"] = {"fast": "priority", "normal": ""}.get(nv, nv)
-    else:
+    if session is None:
         _write_config_key("agent.service_tier", nv)
-    if agent is not None:
-        agent.service_tier = {"fast": "priority", "normal": None}.get(nv, nv)
-        current_overrides = {k: v for k, v in (getattr(agent, "request_overrides", {}) or {}).items()
-                             if k not in ("service_tier", "speed")}
-        agent.request_overrides = {**current_overrides, **(overrides or {})}
-        _persist_live_session_runtime(session)
-        _emit_session_info(params.get("session_id", ""), session)
+    else:
+        pin = {"fast": "priority", "normal": ""}.get(nv, nv)
+        with _deferred_tier_lock(session):
+            # The deferred agent can attach while the selection is being validated.
+            if nv in ("fast", "normal"):
+                agent = session.get("agent")
+            if agent is not None:
+                _apply_session_service_tier(agent, pin or None, explicit=True)
+                agent.service_tier = pin or None
+            # A session pick does not change the profile default; "" pins Normal.
+            session["create_service_tier_override"] = pin
+            if agent is not None:
+                _persist_live_session_runtime(session)
+        if agent is not None:
+            _emit_session_info(params.get("session_id", ""), session)
     return _kv(rid, key, nv)
 
 

@@ -95,6 +95,14 @@ def _release_build_profile_scopes(scopes) -> None:
         _release_profile_runtime_scope_tokens(scopes)
 
 
+def _pin_restored_service_tier(session: dict | None, overrides: dict | None):
+    """Rebuilds use the same pin as a later /fast pick; /new clears it."""
+    tier = (overrides or {}).get("service_tier_override")
+    if session is not None and tier is not None:
+        session.setdefault("create_service_tier_override", tier)
+    return session
+
+
 def _deferred_build_agent_kwargs(current: dict, session_db) -> dict:
     """_make_agent kwargs for a deferred (first-prompt) build. A lazy-resumed (watch) session carries the
     stored conversation id so the upgrade continues it; a cold deferred resume restores the full persisted
@@ -110,9 +118,11 @@ def _deferred_build_agent_kwargs(current: dict, session_db) -> dict:
     else:
         if override := current.get("model_override"):
             kw["model_override"] = override
-        kw.update({k: v for k, v in (("reasoning_config_override", current.get("create_reasoning_override")),
-                                     ("service_tier_override", current.get("create_service_tier_override")))
-                   if v is not None})
+        if (reasoning := current.get("create_reasoning_override")) is not None:
+            kw["reasoning_config_override"] = reasoning
+    # A pick made after resume wins over the stored snapshot, including explicit Normal.
+    if (tier := current.get("create_service_tier_override")) is not None:
+        kw["service_tier_override"] = tier
     return kw
 
 
@@ -159,6 +169,11 @@ def _await_resume_history(sid: str, current: dict) -> bool:
         return _sessions.get(sid) is current
 
 
+def _deferred_tier_lock(session: dict):
+    """Order a session speed edit against publication of its deferred agent."""
+    return session.setdefault("_deferred_tier_lock", threading.Lock())
+
+
 def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     """Attach a freshly built agent to its live record (session DB row deferred to first run_conversation()).
     False when ``session.close`` popped this record mid-build: teardown saw ``agent=None`` and closed
@@ -166,11 +181,17 @@ def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     # Bot Mode gate hint: the DB title lands post-first-turn but the system prompt builds at turn START.
     if _title_hint := str(current.get("pending_title") or "").strip():
         agent._session_title_hint = _title_hint
-    # Under the same lock session.close takes to pop the record: no window between "still live" and "attached".
-    with _sessions_lock:
-        if _sessions.get(sid) is not current:
-            return False
-        current["agent"] = agent
+    with _deferred_tier_lock(current):
+        # The builder may have read Normal before the Desktop acknowledged Fast.
+        pin = current.get("create_service_tier_override")
+        if pin in ("priority", "") and getattr(agent, "service_tier", None) != (pin or None):
+            _apply_session_service_tier(agent, pin or None, explicit=True)
+            agent.service_tier = pin or None
+        # session.close takes the same registry lock to pop the record.
+        with _sessions_lock:
+            if _sessions.get(sid) is not current:
+                return False
+            current["agent"] = agent
     # A workspace move can land while construction is still in flight.
     _register_session_cwd(current)
     _session_todo_state(current)
@@ -179,7 +200,8 @@ def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     # First-submit can insert the row before the deferred runtime exists. Fill its
     # actual named route now; waiting for /model leaves resume with billing "custom".
     if getattr(agent, "_session_db", None) is not None:
-        _persist_live_session_runtime(current)
+        with _deferred_tier_lock(current):
+            _persist_live_session_runtime(current)
     return True
 
 
